@@ -21,8 +21,17 @@
 
 #include "sys_bytes.h"
 
-typedef LONG (NTAPI *PFN_NtLoadDriver)(PUNICODE_STRING);
-typedef LONG (NTAPI *PFN_NtUnloadDriver)(PUNICODE_STRING);
+/* UNICODE_STRING is a WDK/ntdef type, not exported by the user-mode SDK.
+ * This layout matches the NTAPI ABI (SHORT, SHORT, PWSTR) exactly; the
+ * NtLoadDriver/NtUnloadDriver prototypes below take this local struct. */
+typedef struct KM_UCS {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR  Buffer;
+} KM_UCS;
+
+typedef LONG (NTAPI *PFN_NtLoadDriver)(KM_UCS *);
+typedef LONG (NTAPI *PFN_NtUnloadDriver)(KM_UCS *);
 
 #define KM_SVC_REG_PATH L"SYSTEM\\CurrentControlSet\\Services\\keepMovingKm"
 #define KM_SVC_NT_PATH  L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\keepMovingKm"
@@ -54,7 +63,7 @@ int km_direct_load(const km_paths *paths)
     HMODULE ntdll;
     PFN_NtLoadDriver   pLoad;
     PFN_NtUnloadDriver pUnload;
-    UNICODE_STRING     svcUcs;
+    KM_UCS    svcUcs;
     LONG    status = 0;
     BOOL    privOk;
     char    err[256];

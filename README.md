@@ -4,21 +4,19 @@ A watchdog that actually makes you move the mouse: if the keyboard and mouse
 stay idle for the number of seconds you specify, it raises a bugcheck with the
 stop code fixed at **0xABCDEF12**.
 
-v2.0.0 has two crash paths:
+v2.1.0 ships two x64 release variants. Both load the same minimal kernel driver
+that calls `KeBugCheckEx(0xABCDEF12, ...)` in kernel mode; they differ only in
+how that driver gets loaded:
 
-- **Kernel driver (x64, primary):** a minimal WDK driver calls
-  `KeBugCheckEx(0xABCDEF12, ...)` directly in kernel mode.  It is loaded through
-  the vendored [GDRVLoader](https://github.com/zer0condition/gdrvloader)
-  unsigned-driver bypass.
-- **User mode (fallback, all arches):** `NtRaiseHardError` with
-  `OptionShutdownSystem`.  Kept because on some machines the kernel path is
-  blocked (vulnerable-driver blocklist, HVCI, unsupported build); the watchdog
-  falls back to it automatically.
+| Variant | How the driver is loaded | Third-party vulnerable driver | User-mode fallback |
+| --- | --- | --- | --- |
+| **BYOVD** | Vendored [GDRVLoader](https://github.com/zer0condition/gdrvloader) bypass clears DSE briefly, loads our driver, restores DSE | Yes (Gigabyte GIO target) | Yes: falls back to `NtRaiseHardError` if the bypass fails |
+| **testsigning** | Our own driver, signed with an HFunction2013 self-signed cert, loaded directly via `NtLoadDriver` | No | No: a load failure is reported and the watchdog disarms |
 
 MSVC-built CLI, `start` returns immediately without blocking your terminal,
-logs go to a file instead of flooding the console.  The watchdog itself does
-not touch the screensaver, power policy, or display settings; the driver loader
-writes only temporary service keys that it cleans up itself.
+logs go to a file instead of flooding the console. The watchdog itself does
+not touch the screensaver, power policy, or display settings; the loader writes
+only temporary service keys that it cleans up itself.
 
 ```
 keepMoving start 300         # bugcheck after 5 minutes of no mouse/keyboard
@@ -47,7 +45,6 @@ Why this API, mapped to the constraints:
 | Requirement | Decision |
 | --- | --- |
 | Change no system settings | No registry, no screensaver, no power policy — one read-only API |
-| No kernel driver | Not needed; the kernel itself maintains the input timestamp |
 | No hooks | No hooks installed, no injection, nothing in AV red zones |
 | Cover keyboard and mouse | The API counts session-wide input events, not one window's messages |
 
@@ -66,15 +63,14 @@ Known boundaries (don't expect more than it can deliver):
   uses `GetTickCount64()` (64-bit, effectively never wraps), and when the 32-bit
   `GetLastInputInfo().dwTime` shows "the current low 32 bits are smaller than
   the last input", the code detects a wrap and reconstructs the idle value
-  against the previous window. A machine uptimes of 50 days does not misfire.
+  against the previous window. A machine uptime of 50 days does not misfire.
 
 If on a real machine this API is genuinely unavailable, the program chooses to
-**fail loudly** rather than silently degrade. Fallbacks are discussed in
-section 7.
+**fail loudly** rather than silently degrade.
 
 ## 2. How the bugcheck is raised
 
-### 2.1 Kernel driver (x64, primary)
+### 2.1 Common kernel driver
 
 `driver/kmbugcheck.c` is a minimal legacy NT driver. Its `DriverEntry` calls:
 
@@ -85,25 +81,54 @@ KeBugCheckEx(0xABCDEF12, 0, 0, 0, 0x4B4D5645);  /* tag "KMVE" */
 `KeBugCheckEx` does not return; the machine stops immediately in kernel mode,
 which does not depend on the user-mode hard-error path behaving correctly.
 
-The driver is unsigned (no EV certificate in this build), so it cannot load on
-stock x64 Windows directly.  It is loaded through the vendored
+### 2.2 BYOVD variant
+
+The driver has no EV certificate, so on stock x64 Windows it cannot load
+directly. This variant loads it through the vendored
 [GDRVLoader](https://github.com/zer0condition/gdrvloader) bypass (MIT, under
 `third_party/gdrvloader`): the loader drops the embedded vulnerable Gigabyte
 `gdrv.sys`, uses its arbitrary-memcpy IOCTL to briefly clear `g_CiOptions`,
 loads our driver through the service manager, restores `g_CiOptions`, then
-unloads and deletes the loader service.  Our own driver service key is removed
+unloads and deletes the loader service. Our own driver service key is removed
 after load.
 
-**Caveats you should know about:**
+**Caveats:**
 
 - Modern Windows ships a **vulnerable-driver blocklist** (HVCI / Microsoft
   recommended block rules) that blocks many known vulnerable drivers, including
-  the Gigabyte GIO target.  On an updated, hardened machine the bypass will
-  fail; the watchdog logs the NTSTATUS and falls back to the user-mode path.
+  the Gigabyte GIO target. On an updated, hardened machine the bypass will
+  fail; the watchdog logs the NTSTATUS and **falls back to the user-mode path**
+  (section 2.4).
 - The bypass needs an elevated token with `SeLoadDriverPrivilege`.
-- x86 builds ship **no** kernel driver; they use the user-mode path only.
 
-### 2.2 User mode (fallback, all arches)
+### 2.3 testsigning variant
+
+This variant does **not** use BYOVD or any third-party vulnerable driver. The
+driver is signed with an HFunction2013 self-signed code-signing certificate
+(generated in CI; the private key never leaves the runner and is not committed)
+and loaded directly with `NtLoadDriver`.
+
+The package ships the public key as `HFunction2013-driver-cert.cer`. The target
+machine must trust that cert by one of two routes:
+
+1. **Normal signed mode (recommended for a fixed machine):** import the
+   `.cer` into both **Trusted Root Certification Authorities** and **Trusted
+   Publishers** (Local Machine store). No boot-config change is needed; the
+   driver loads under regular DSE.
+2. **Testsigning mode:** enable testsigning (`bcdedit /set testsigning on`,
+   reboot) and import the `.cer` to Trusted Publishers. The desktop shows the
+   usual test-mode watermark.
+
+In this variant a direct-load failure is **not** followed by any user-mode
+bugcheck: the NTSTATUS is logged, the watchdog disarms, and the process exits
+with code 7.
+
+**Secure Boot:** when Secure Boot is enabled, testsigning is disabled and a
+self-signed driver will not pass DSE unless the public key is enrolled in the
+UEFI `db`. On a locked-down machine use the BYOVD variant or enroll the cert
+in firmware.
+
+### 2.4 User-mode path (BYOVD fallback only)
 
 When the third "response option" argument of `ntdll!NtRaiseHardError` is
 `OptionShutdownSystem` (enum value 6, zero-based in `winnt.h`), the executive
@@ -126,11 +151,8 @@ keepMoving, not a real hardware fault.
 
 This path needs privileges: the caller's token must be able to enable
 `SeShutdownPrivilege` (some configurations also check `SeTcbPrivilege`). The
-program **tries both** and logs every step:
-
-- Success → immediate bugcheck; the last log line is `calling NtRaiseHardError(...)`.
-- Failure → the NTSTATUS is recorded, the watchdog stays armed, and it retries
-  in 60 seconds. It neither silently fails nor floods the log.
+program **tries both** and logs every step. On failure the watchdog stays armed
+and retries in 60 seconds.
 
 So: **run it elevated** (being in the Administrators group per `whoami` is not
 enough — you need a truly elevated token). If the log shows
@@ -162,8 +184,9 @@ keepMoving version | help
   `--clear` wipes the previous crash marker.
 - `run`: foreground mode, log mirrored to the console, Ctrl+C to stop. Use it
   to tune thresholds, not to stand guard.
-- `diag`: session id, window station, whether `GetLastInputInfo` works, whether
-  `SeShutdown`/`SeTcb` can be held, where the data directory is. **Run this first.**
+- `diag`: version, variant, session id, window station, whether
+  `GetLastInputInfo` works, whether `SeShutdown`/`SeTcb` can be held, where the
+  data directory is. **Run this first.**
 - `crash --confirm`: triggers a bugcheck immediately to verify the whole chain.
   The `--confirm` guard is deliberate.
 
@@ -172,13 +195,14 @@ keepMoving version | help
 ```
 > keepMoving diag
 keepMoving diagnostics
-version        : 1.0.0
+version        : 2.1.0
+variant        : testsigning
 session id     : 1
 window station : WinSta0
 interactive    : yes
 GetLastInputInfo: ok (last input 3210 ms ago)
 SeShutdownPriv : held
-SeTcbPriv     : NOT held - privilege SeTcbPrivilege is not held by this token
+SeTcbPriv      : NOT held - privilege SeTcbPrivilege is not held by this token
 ...
 
 > keepMoving start 5m
@@ -192,7 +216,7 @@ idle      : 42.5 s
 remaining : 257.5 s
 started   : uptime 00:03:11
 mechanism : GetLastInputInfo polling every 50 ms
-bugcheck  : 0xABCDEF12 (NtRaiseHardError, OptionShutdownSystem)
+bugcheck  : 0xABCDEF12 (kernel driver, testsigning variant)
 log       : C:\Users\me\AppData\Local\keepMoving\keepMoving.log
 ```
 
@@ -206,7 +230,7 @@ log       : C:\Users\me\AppData\Local\keepMoving\keepMoving.log
 | 3 | `stop` called with no running worker |
 | 4 | Internal error (spawn failed, state file unwritable, etc.) |
 | 5 | Cannot observe input (non-interactive window station); refusing to arm |
-| 7 | `NtRaiseHardError` returned without bugchecking (usually missing privilege) |
+| 7 | Driver launch / bugcheck call failed (usually missing privilege or untrusted cert) |
 
 ## 4. Logging
 
@@ -214,19 +238,6 @@ log       : C:\Users\me\AppData\Local\keepMoving\keepMoving.log
 above 2 MiB. Every line carries a millisecond timestamp, pid, tid and level, and
 every write is `fflush`ed — the last line before the bugcheck must hit disk, or
 the log loses its only evidence value.
-
-A full lifecycle looks roughly like this:
-
-```
-2026-11-13 22:40:01.123 pid=18424 tid=19012 INFO  keepMoving worker starting, version 2.0.0
-2026-11-10 22:40:01.126 pid=18424 tid=19012 INFO  input source: GetLastInputInfo (user mode, no hooks, no driver)
-2026-11-10 22:40:01.130 pid=18424 tid=19012 INFO  watchdog armed, idle limit 300000 ms, poll interval 50 ms
-2026-11-10 22:40:31.132 pid=18424 tid=19012 INFO  heartbeat: idle 12.0 s, remaining 288.0 s, limit 300 s
-2026-11-10 22:44:50.140 pid=18424 tid=19012 WARN  10 s left: idle 290.0 s of 300 s, move the mouse now
-2026-11-10 22:45:00.145 pid=18424 tid=19012 WARN  IDLE LIMIT REACHED: no keyboard/mouse input for 300.1 s (limit 300 s)
-2026-11-10 22:45:00.150 pid=18424 tid=19012 INFO  SeShutdownPrivilege: enabled
-2026-11-10 22:45:00.151 pid=18424 tid=19012 INFO  calling NtRaiseHardError(status=0xABCDEF12, ...)
-```
 
 A `%LOCALAPPDATA%\keepMoving\last-crash.txt` is also written; after a reboot
 `query` surfaces it, so you do not have to dig through Event Viewer to find out
@@ -244,18 +255,16 @@ still alive.
 `KeBugCheckEx` from our own driver is the deterministic stop path; it bypasses
 whatever made the user-mode call no-op.
 
-**Why a loader submodule instead of signing the driver**: no EV code-signing
-certificate is available for this build, and turning on test-signing is itself a
-boot-config change.  The vendored GDRVLoader bypass loads the unsigned driver
-through a window where DSE is briefly disabled, then restores it.  Upstream is
-MIT-licensed and stays in `third_party/gdrvloader` untouched; only a thin
-`src/gdrv_bridge.cpp` extern-"C" wrapper is added.
+**Two load paths**: the BYOVD variant keeps the GDRVLoader bypass for machines
+where no signing trust can be established; the testsigning variant trades the
+third-party vulnerable driver for a self-signed cert the target machine must
+explicitly trust. Pick the one that matches your machine's policy.
 
 **Why not a screensaver**: renaming the exe to `.scr` and pointing
 `SCRNSAVE.EXE` at it does get launched when the system thinks it is idle, but
 it changes system settings, only gives you the system's own idle judgement
 (granularity 1 minute, lives in the power plan), and the screensaver exits on
-any keypress — its lifetime is out of your control.  As a trigger it is less
+any keypress — its lifetime is out of your control. As a trigger it is less
 clean than one `start`.
 
 **Input detection** still uses `GetLastInputInfo` polling: the driver only
@@ -263,30 +272,41 @@ raises the bugcheck; it does not observe input.
 
 ## 6. Building
 
-Artifacts are built by GitHub Actions on `windows-latest`.  The image ships the
-DriverKit VS extension but not the km headers/lib payload, so the x64 job first
+Artifacts are built by GitHub Actions on `windows-latest`. The image ships the
+DriverKit VS extension but not the km headers/lib payload, so the job first
 installs the matching WDK 26100 (`scripts/install-wdk.ps1`) before compiling the
-driver; nothing is compiled locally:
+driver; nothing heavy is compiled locally:
 
 ```powershell
-# 1) x64 only: build the kernel driver with the WDK
+# 1) Build the kernel driver with the WDK
 ./scripts/build-driver.ps1 -Source driver/kmbugcheck.c -Out build/kmbugcheck.sys
-# 2) embed the driver blob into src/sys_bytes.h
+# 2) Sign it with the HFunction2013 self-signed cert (exports the public .cer)
+./scripts/sign-driver.ps1 -Sys build/kmbugcheck.sys -CertOut build/HFunction2013-driver-cert.cer
+# 3) Embed the signed driver blob into src/sys_bytes.h
 ./scripts/gen-sys-header.ps1 -Out src/sys_bytes.h -Sys build/kmbugcheck.sys
-# 3) build the exe matrix
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+# 4) Build one variant
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKM_VARIANT=BYOVD
 cmake --build build --config Release
 ```
 
-- Matrix: `x64` + `x86`.  The kernel driver and loader are x64-only; the x86
-  exe ships the user-mode fallback only.
+- Matrix: `BYOVD` + `TESTSIGNING`, both x64. `KM_VARIANT` selects the loader
+  path; only the BYOVD build compiles the vendored GDRVLoader sources.
 - CRT statically linked (`/MT`); target machines need no VC++ runtime.
-- Exe links `user32`, `advapi32`, and (x64) `shlwapi`; the loader sources come
-  from the vendored submodule.
+- Exe links `user32`, `advapi32`, `ntdll`; the BYOVD build additionally links
+  `shlwapi` and pulls the loader sources from the vendored submodule.
 - CI runs a `--dry-run` smoke test: `version` / `diag` / `start 120 --dry-run`
   / `query` / a duplicate `start` (must be rejected) / `stop` / `query` again,
   plus a `start 120 --warn` that is stopped before the dialog fires.
   **CI never actually bugchecks**, or the runner would die on the spot.
+
+### Release artifacts
+
+Each tag builds two x64 zips:
+
+- `keepMoving-BYOVD-x64.zip` — `keepMoving-BYOVD-x64.exe`, signed
+  `kmbugcheck-BYOVD-x64.sys`, `README.md`.
+- `keepMoving-testsigning-x64.zip` — `keepMoving-testsigning-x64.exe`, signed
+  `kmbugcheck-testsigning-x64.sys`, `HFunction2013-driver-cert.cer`, `README.md`.
 
 ## 7. If `GetLastInputInfo` does not work in your environment
 
@@ -302,8 +322,8 @@ container without an interactive window station. Options:
    `GetLastInputInfo`. Still pure user mode, still no system changes — but it
    only works in a process with a window station, so it cannot rescue case 1.
    Not built into this version; the hook is left in `input.c`.
-3. **Kernel driver**: shipped in v2.0.0 (x64) to raise the bugcheck in kernel
-   mode; it does not observe input. See section 2 and 5.
+3. **Kernel driver**: shipped in v2.1.0 (x64) to raise the bugcheck in kernel
+   mode; it does not observe input. See section 2.
 4. **Screensaver**: it changes system settings; not recommended.
 
 ## 8. Layout
@@ -315,18 +335,21 @@ keepMoving/
 ├─ .github/workflows/build.yml     # windows-latest + WDK/MSVC + Ninja matrix build
 ├─ driver/kmbugcheck.c              # KeBugCheckEx kernel driver (x64)
 ├─ scripts/
+│  ├─ install-wdk.ps1              # install the WDK km headers/libs in CI
 │  ├─ build-driver.ps1             # WDK cl/link build of kmbugcheck.sys
+│  ├─ sign-driver.ps1              # HFunction2013 self-signed cert + signtool sign
 │  ├─ gen-sys-header.ps1           # embed the .sys blob into sys_bytes.h
 │  └─ smoke-test.ps1               # dry-run-only smoke test
-├─ third_party/gdrvloader/          # vendored MIT unsigned-driver loader (submodule)
+├─ third_party/gdrvloader/          # vendored MIT unsigned-driver loader (submodule, BYOVD only)
 └─ src/
-   ├─ km.h             # shared declarations, constants, exit codes
+   ├─ km.h             # shared declarations, constants, exit codes, variant macros
    ├─ main.c           # wmain: command parsing and dispatch
    ├─ worker.c         # watchdog loop, start/stop/query/diag/crash
    ├─ input.c         # GetLastInputInfo wrapper
-   ├─ bsod.c           # privilege enablement + NtRaiseHardError
-   ├─ driver_launch.c  # x64 driver load path through the GDRVLoader bridge
-   ├─ gdrv_bridge.cpp # extern "C" wrapper around the vendored loader
+   ├─ bsod.c          # privilege enablement + NtRaiseHardError
+   ├─ driver_launch.c # variant dispatch: BYOVD bridge / direct load
+   ├─ direct_loader.c # TESTSIGNING: NtLoadDriver direct load (x64)
+   ├─ gdrv_bridge.cpp # extern "C" wrapper around the vendored loader (BYOVD)
    ├─ state.c         # state.ini and last-crash.txt
    ├─ log.c           # timestamped/pid/tid file logging
    └─ util.c          # paths, process liveness, error formatting
@@ -337,6 +360,6 @@ keepMoving/
 This program's job is to stop the machine when you stop touching it. It does
 exactly that, and by design pollutes nothing: it writes files under its own
 directory, calls one read-only input API, and leaves screensaver/power/display
-settings alone. The driver loader writes only temporary service keys it removes
+settings alone. The loader writes only temporary service keys it removes
 itself. But a bugcheck does destroy unsaved work — run `--dry-run` first, then
 `start 5m`.

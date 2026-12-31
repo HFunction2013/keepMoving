@@ -210,7 +210,7 @@ int km_worker_core(DWORD interval, int mode, BOOL console)
         goto cleanup;
     }
 
-    KM_INFO("input source: GetLastInputInfo (user mode, no hooks, no driver)");
+    KM_INFO("input source: GetLastInputInfo (user-mode polling, no hooks)");
 
     ZeroMemory(&st, sizeof(st));
     st.pid = GetCurrentProcessId();
@@ -289,16 +289,31 @@ int km_worker_core(DWORD interval, int mode, BOOL console)
             } else {
 #ifdef _WIN64
                 int dr = km_driver_launch(&paths);
+#else
+                int dr = KM_EXIT_ERROR;
+#endif
+#ifdef KM_VARIANT_TESTSIGNING
+                /* No user-mode fallback in this variant: a direct-load failure
+                 * is reported and the watchdog disarms. */
+                if (dr != KM_EXIT_OK) {
+                    KM_ERROR("signed driver direct load failed; aborting "
+                             "without user-mode bugcheck");
+                    rc = KM_EXIT_CRASH_CALL_FAIL;
+                    break;
+                }
+                KM_WARN("driver returned without stopping the machine");
+                break;
+#else
                 if (dr == KM_EXIT_OK)
                     KM_WARN("driver returned without stopping the machine; "
                             "trying user-mode bugcheck");
                 else
                     KM_WARN("kernel driver launch failed; falling back to "
                             "NtRaiseHardError");
-#endif
                 rc = km_try_crash(interval, (DWORD)idle, limit_ms);
                 crash_retry_until = now64 + KM_CRASH_RETRY_MS;
                 rc = KM_EXIT_OK;
+#endif
             }
         } else {
             crash_retry_until = 0;
@@ -712,8 +727,8 @@ int km_cmd_query(int as_json, int clear_crash, int watch)
             printf("started   : uptime %s\n", uptime);
             printf("mechanism : GetLastInputInfo polling every %lu ms\n",
                    (unsigned long)KM_POLL_MS);
-            printf("bugcheck  : 0x%08lX (NtRaiseHardError, OptionShutdownSystem)\n",
-                   (unsigned long)KM_BUGCHECK_CODE);
+            printf("bugcheck  : 0x%08lX (kernel driver, %s variant)\n",
+                   (unsigned long)KM_BUGCHECK_CODE, KM_VARIANT_NAME);
         } else {
             printf("state     : STOPPED\n");
             if (km_state_read(&paths, &st) && st.valid)
@@ -774,6 +789,7 @@ int km_cmd_diag(void)
 
     printf("keepMoving diagnostics\n");
     printf("version        : %s\n", KM_VERSION_STR);
+    printf("variant        : %s\n", KM_VARIANT_NAME);
     printf("exe            : %ls\n", exe);
     printf("pid            : %lu\n", (unsigned long)GetCurrentProcessId());
     printf("session id     : %lu\n", (unsigned long)sid);
@@ -842,10 +858,23 @@ int km_cmd_crash(void)
 #ifdef _WIN64
     {
         int dr = km_driver_launch(&paths);
+#  ifdef KM_VARIANT_TESTSIGNING
+        if (dr != KM_EXIT_OK) {
+            KM_ERROR("direct driver load failed; aborting without "
+                     "NtRaiseHardError");
+            printf("keepMoving: direct driver load failed (code %d).\n", dr);
+            km_log_close();
+            return KM_EXIT_CRASH_CALL_FAIL;
+        }
+        KM_INFO("driver loaded; DriverEntry should have raised the bugcheck");
+        km_log_close();
+        return KM_EXIT_OK;
+#  else
         if (dr == KM_EXIT_OK)
             KM_INFO("driver loaded; DriverEntry should have raised the bugcheck");
         else
             KM_WARN("driver launch failed; falling back to NtRaiseHardError");
+#  endif
     }
 #endif
 

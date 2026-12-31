@@ -1,22 +1,30 @@
 /*
- * Kernel-driver launch path (v2.0.0, x64 only).
+ * Kernel-driver launch dispatch (v2.1.0, x64).
  *
- * On some machines NtRaiseHardError(OptionShutdownSystem) does not actually stop
- * the machine.  Here we instead load our own kmbugcheck.sys through the vendored
- * GDRVLoader bypass: DriverEntry calls KeBugCheckEx(0xABCDEF12, ...) directly in
- * kernel mode.
+ * The two build variants take different load paths:
  *
- * The vulnerable gdrv.sys bytes and our own driver blob are embedded in the exe;
- * both are dropped next to the state directory, loaded, then deleted.  If the
- * bypass cannot load the driver (vulnerable-driver blocklist, unsupported build,
- * missing privilege) the caller falls back to the NtRaiseHardError path.
+ *   KM_VARIANT_BYOVD       - drop the embedded gdrv.sys + our driver, then load
+ *                            our driver through the vendored GDRVLoader bypass.
+ *   KM_VARIANT_TESTSIGNING - drop only our signed driver and load it directly
+ *                            via NtLoadDriver (see direct_loader.c).
  *
- * x86 builds have no kernel path; km_driver_launch() reports unavailable.
+ * On a non-x64 build there is no kernel path at all.
  */
 
 #include "km.h"
 
 #ifdef _WIN64
+
+#if defined(KM_VARIANT_TESTSIGNING)
+
+extern int km_direct_load(const km_paths *paths);
+
+int km_driver_launch(const km_paths *paths)
+{
+    return km_direct_load(paths);
+}
+
+#else  /* BYOVD variant */
 
 #include "sys_bytes.h"
 
@@ -43,7 +51,7 @@ static BOOL write_blob(const wchar_t *path,
     return ok;
 }
 
-int km_driver_launch(const km_paths *paths)
+static int km_byovd_launch(const km_paths *paths)
 {
     wchar_t gdrv[MAX_PATH];
     wchar_t sys[MAX_PATH];
@@ -84,6 +92,13 @@ int km_driver_launch(const km_paths *paths)
     return KM_EXIT_CRASH_CALL_FAIL;
 }
 
+int km_driver_launch(const km_paths *paths)
+{
+    return km_byovd_launch(paths);
+}
+
+#endif /* KM_VARIANT_TESTSIGNING */
+
 #else  /* !_WIN64 */
 
 int km_driver_launch(const km_paths *paths)
@@ -93,4 +108,4 @@ int km_driver_launch(const km_paths *paths)
     return KM_EXIT_ERROR;
 }
 
-#endif
+#endif /* _WIN64 */

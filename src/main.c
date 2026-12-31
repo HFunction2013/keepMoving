@@ -97,7 +97,7 @@ int wmain(int argc, wchar_t **argv)
 
     if (arg_is(argv[1], L"version") || arg_is(argv[1], L"-v") ||
         arg_is(argv[1], L"--version")) {
-        printf("keepMoving %s\n", KM_VERSION_STR);
+        printf("keepMoving %s (%s)\n", KM_VERSION_STR, KM_VARIANT_NAME);
         return KM_EXIT_OK;
     }
 

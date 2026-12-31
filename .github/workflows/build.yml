@@ -11,12 +11,12 @@ permissions:
 
 jobs:
   build:
-    name: msvc-${{ matrix.arch }}
+    name: msvc-x64-${{ matrix.variant }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        arch: [ x64, x86 ]
+        variant: [ BYOVD, TESTSIGNING ]
 
     steps:
       - uses: actions/checkout@v4
@@ -26,36 +26,31 @@ jobs:
       - name: Set up MSVC toolchain
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ matrix.arch }}
+          arch: x64
 
-      - name: Install WDK kernel headers/libs (x64)
-        if: matrix.arch == 'x64'
+      - name: Install WDK kernel headers/libs
         shell: pwsh
         run: ./scripts/install-wdk.ps1
 
-      - name: Probe WDK layout (x64)
-        if: matrix.arch == 'x64'
+      - name: Probe WDK layout
         shell: pwsh
         continue-on-error: true
         run: ./scripts/probe-wdk.ps1
 
-      - name: Build kernel driver (x64)
-        if: matrix.arch == 'x64'
+      - name: Build kernel driver
         shell: pwsh
         run: ./scripts/build-driver.ps1 -Source driver/kmbugcheck.c -Out build/kmbugcheck.sys
 
-      - name: Embed driver blob into sys_bytes.h (x64)
-        if: matrix.arch == 'x64'
+      - name: Sign driver (HFunction2013 self-signed)
+        shell: pwsh
+        run: ./scripts/sign-driver.ps1 -Sys build/kmbugcheck.sys -CertOut build/HFunction2013-driver-cert.cer
+
+      - name: Embed signed driver blob into sys_bytes.h
         shell: pwsh
         run: ./scripts/gen-sys-header.ps1 -Out src/sys_bytes.h -Sys build/kmbugcheck.sys
 
-      - name: Regenerate empty sys_bytes.h stub (x86)
-        if: matrix.arch == 'x86'
-        shell: pwsh
-        run: ./scripts/gen-sys-header.ps1 -Out src/sys_bytes.h
-
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKM_VARIANT=${{ matrix.variant }}
 
       - name: Build
         run: cmake --build build --config Release
@@ -63,22 +58,24 @@ jobs:
       - name: Smoke test
         shell: pwsh
         continue-on-error: true
-        run: ./scripts/smoke-test.ps1 -Exe build/keepMoving.exe -Arch ${{ matrix.arch }}
+        run: ./scripts/smoke-test.ps1 -Exe build/keepMoving.exe -Arch "x64-${{ matrix.variant }}"
 
       - name: Stage
         shell: pwsh
         run: |
+          $variant = "${{ matrix.variant }}"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build/keepMoving.exe "dist/keepMoving-${{ matrix.arch }}.exe"
-          if (Test-Path build/kmbugcheck.sys) {
-            Copy-Item build/kmbugcheck.sys "dist/kmbugcheck-${{ matrix.arch }}.sys"
+          Copy-Item build/keepMoving.exe "dist/keepMoving-$variant-x64.exe"
+          Copy-Item build/kmbugcheck.sys "dist/kmbugcheck-$variant-x64.sys"
+          if ($variant -eq 'TESTSIGNING') {
+            Copy-Item build/HFunction2013-driver-cert.cer "dist/HFunction2013-driver-cert.cer"
           }
           Copy-Item README.md dist/README.md
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: keepMoving-${{ matrix.arch }}
+          name: keepMoving-${{ matrix.variant }}-x64
           path: dist/*
           if-no-files-found: error
 
@@ -97,7 +94,7 @@ jobs:
       - name: Package
         run: |
           cd artifacts
-          for d in keepMoving-*; do
+          for d in keepMoving-*-x64; do
             (cd "$d" && zip -r "../${d}.zip" .)
           done
           ls -la

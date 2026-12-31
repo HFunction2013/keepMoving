@@ -19,8 +19,22 @@
 #include <wchar.h>
 #include <strsafe.h>
 
-#define KM_VERSION_STR "2.0.0"
+#define KM_VERSION_STR "2.1.0"
 #define KM_APP_NAME    L"keepMoving"
+
+/*
+ * Driver-load variant, chosen at configure time by CMake:
+ *   KM_VARIANT_BYOVD      - load the driver through the vendored GDRVLoader bypass.
+ *   KM_VARIANT_TESTSIGNING - load the signed driver directly via NtLoadDriver.
+ * Defaults to BYOVD when neither is defined (local builds).
+ */
+#if defined(KM_VARIANT_TESTSIGNING)
+#define KM_VARIANT_NAME "testsigning"
+#elif defined(KM_VARIANT_BYOVD)
+#define KM_VARIANT_NAME "BYOVD"
+#else
+#define KM_VARIANT_NAME "BYOVD"
+#endif
 
 /* Bugcheck code that will be shown on the blue screen. */
 #define KM_BUGCHECK_CODE 0xABCDEF12UL

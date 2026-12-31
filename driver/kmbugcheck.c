@@ -1,10 +1,10 @@
 /*
- * keepMoving v2.0.0 kernel driver.
+ * keepMoving v2.1.0 kernel driver (x64), shared by both release variants.
  *
  * Minimal legacy NT driver: the moment DriverEntry runs, it raises bugcheck
  * 0xABCDEF12 directly in kernel mode.  The user-mode NtRaiseHardError path is
- * kept as a fallback; on some machines it does not actually stop the machine,
- * which is why this driver exists.
+ * kept only as the BYOVD fallback; on some machines it does not actually stop
+ * the machine, which is why this driver exists.
  *
  * Params:
  *   BugCheckCode = 0xABCDEF12

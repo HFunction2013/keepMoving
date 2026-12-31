@@ -1,8 +1,8 @@
 # Generate src/sys_bytes.h embedding the built kmbugcheck.sys.
 #
 # If -Sys is omitted (or the file is empty), an empty driver blob is emitted so
-# the x86 / local build still compiles; the launch path then reports that no
-# driver payload is embedded.
+# a local build without the WDK-built driver still compiles; the launch path
+# then reports that no driver payload is embedded.
 #
 # Usage:
 #   pwsh scripts/gen-sys-header.ps1 -Out src/sys_bytes.h [-Sys build/kmbugcheck.sys]
